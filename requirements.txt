@@ -6,3 +6,4 @@ pydantic
 groq
 python-multipart
 pypdf2
+supabase

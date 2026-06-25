@@ -1,13 +1,21 @@
 import os
 import json
+import uuid
 from datetime import datetime
 from fastapi import APIRouter, Query, HTTPException
-from schemas.interview import StartRequest, TranscriptSave
-from services.session_store import session_db
-from services.question_loader import load_questions, load_coding_questions
+from schemas.interview import StartRequest
+from services.session_store import session_db, interview_sessions
+from services.question_loader import load_coding_questions, load_preset_questions
 from services.prompt_builder import build as build_prompt
-from services.vapi_service import start_call
-from services.resume_service import generate_coding_question
+from services.resume_service import (
+    _fallback_resume_questions,
+    analyse_resume,
+    calculate_readiness,
+    generate_coding_question,
+    generate_resume_questions,
+)
+from services.supabase_service import get_resume
+from services.evaluator import evaluate_interview
 
 router = APIRouter()
 
@@ -20,8 +28,105 @@ async def start_interview(payload: StartRequest):
     session_key = payload.resume_session_key
     role = payload.role
     duration_mins = payload.duration_mins
+
+    if payload.user_id:
+        try:
+            resume_text = get_resume(payload.user_id)
+        except Exception as e:
+            raise HTTPException(status_code=503, detail=f"Supabase resume lookup failed: {str(e)}")
+
+        if not resume_text:
+            raise HTTPException(status_code=404, detail=f"Resume not found for user_id: {payload.user_id}")
+
+        preset_questions = load_preset_questions(role, payload.asked_preset_questions)
+        if not preset_questions:
+            raise HTTPException(status_code=404, detail=f"No preset questions found for role: {role}")
+
+        try:
+            analysis = analyse_resume(resume_text, role)
+        except Exception as e:
+            print(f"Groq Resume Analysis failed for Supabase flow: {e}. Falling back to default analysis template.")
+            analysis = {
+                "candidate_name": "Candidate",
+                "key_skills": [],
+                "experience_years": 0,
+                "notable_projects": [],
+                "education": "Unknown",
+                "resume_summary": "Resume was loaded from Supabase, but automated analysis is unavailable.",
+                "strong_areas": [],
+                "weak_areas_to_probe": [],
+            }
+
+        preset_concepts = []
+        for question in preset_questions:
+            preset_concepts.extend(question.get("concepts", []) or [])
+
+        try:
+            resume_questions = generate_resume_questions(
+                analysis,
+                role,
+                asked_resume_questions=payload.asked_resume_questions,
+                preset_concepts=preset_concepts,
+            )
+        except Exception as e:
+            print(f"Groq Resume Question Generation failed for Supabase flow: {e}. Falling back to deterministic questions.")
+            asked_text = {text.lower().strip() for text in payload.asked_resume_questions}
+            resume_questions = [
+                q for q in _fallback_resume_questions(analysis, role)
+                if q.get("question", "").lower().strip() not in asked_text
+            ][:5]
+            if not resume_questions:
+                resume_questions = _fallback_resume_questions(analysis, role)[:5]
+
+        readiness = calculate_readiness(analysis, role)
+        analysis["engineering_readiness"] = readiness
+        interview_id = str(uuid.uuid4())
+        coding_question = None
+        try:
+            presets = load_coding_questions(role)
+            coding_question = presets[0] if presets else generate_coding_question(analysis, role)
+        except Exception as e:
+            print(f"Coding question unavailable for Supabase flow: {e}")
+
+        system_prompt = build_prompt(
+            role=role,
+            duration_mins=duration_mins,
+            resume_questions=resume_questions,
+            preset_questions=preset_questions,
+            resume_analysis=analysis,
+            coding_question=coding_question,
+        )
+
+        interview_sessions[interview_id] = {
+            "user_id": payload.user_id,
+            "role": role,
+            "interview_type": payload.interview_type,
+            "questions": preset_questions + resume_questions,
+            "analysis": analysis,
+        }
+
+        return {
+            "success": True,
+            "data": {
+                "interview_id": interview_id,
+                "call_id": f"web-{interview_id}",
+                "status": "prepared",
+                "system_prompt": system_prompt,
+                "max_duration_seconds": duration_mins * 60,
+                "preset_questions": preset_questions,
+                "resume_questions": resume_questions,
+            },
+            "error": None,
+        }
     
     # 1. Load session data
+    if not session_key:
+        return {
+            "success": False,
+            "data": None,
+            "error": "Either resume_session_key or user_id is required."
+        }
+
     if session_key not in session_db:
         return {
             "success": False,
@@ -33,7 +138,7 @@ async def start_interview(payload: StartRequest):
     
     try:
         # 2. Load preset questions for the role
-        preset_questions = load_questions(role)
+        preset_questions = load_preset_questions(role, payload.asked_preset_questions)
         
         # 3. Pre-fetch or load coding question (needed for the system prompt Part 2 description)
         coding_question = session_data.get("coding_question")
@@ -72,12 +177,22 @@ async def start_interview(payload: StartRequest):
         
         # 5. Prepare WebRTC session metadata
         max_duration_seconds = duration_mins * 60
+        interview_id = str(uuid.uuid4())
         call_id = f"web-{session_key}"
         session_data["call_id"] = call_id
+        session_data["interview_id"] = interview_id
+        interview_sessions[interview_id] = {
+            "user_id": payload.user_id,
+            "role": role,
+            "interview_type": payload.interview_type,
+            "questions": preset_questions + session_data.get("resume_questions", []),
+            "session_key": session_key,
+        }
         
         return {
             "success": True,
             "data": {
+                "interview_id": interview_id,
                 "call_id": call_id,
                 "status": "prepared",
                 "system_prompt": system_prompt,
@@ -164,6 +279,47 @@ async def save_interview_transcript(payload: dict):
     Saves the interview transcript. Supports both VAPI webhook formats
     (end-of-call-report) and standard direct POST payloads.
     """
+    if payload.get("user_id") and payload.get("interview_id"):
+        user_id = payload["user_id"]
+        interview_id = payload["interview_id"]
+        transcript = payload.get("transcript", [])
+        session = interview_sessions.get(interview_id, {})
+        questions = session.get("questions")
+        if not questions:
+            questions = [
+                {"question": item.get("content") or item.get("message") or "", "concepts": []}
+                for item in transcript
+                if str(item.get("role", "")).lower() in {"assistant", "interviewer", "bot"}
+            ]
+        if not questions:
+            raise HTTPException(status_code=400, detail="No interview questions available for evaluation.")
+
+        try:
+            result = evaluate_interview(
+                user_id=user_id,
+                interview_id=interview_id,
+                questions=questions,
+                transcript=transcript,
+                interview_type=session.get("interview_type", payload.get("interview_type", "Technical Interview")),
+            )
+        except Exception as e:
+            raise HTTPException(status_code=503, detail=f"Evaluation failed: {str(e)}")
+
+        interview_sessions.pop(interview_id, None)
+        session_key = session.get("session_key")
+        if session_key:
+            session_db.pop(session_key, None)
+
+        return {
+            "success": True,
+            "data": {
+                "status": "evaluation complete",
+                "interview_id": interview_id,
+                "summary": result["summary"],
+            },
+            "error": None,
+        }
+
     # 1. Check if this is a VAPI end-of-call webhook
     if "message" in payload and isinstance(payload["message"], dict):
         message = payload["message"]

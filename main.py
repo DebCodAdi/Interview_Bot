@@ -8,6 +8,7 @@ load_dotenv()
 
 from routers.resume import router as resume_router
 from routers.interview import router as interview_router
+from routers.evaluation import router as evaluation_router
 
 app = FastAPI(
     title="MIT Interview Bot AI Engine",
@@ -27,6 +28,7 @@ app.add_middleware(
 # Register routers
 app.include_router(resume_router, prefix="/resume", tags=["Resume"])
 app.include_router(interview_router, prefix="/interview", tags=["Interview"])
+app.include_router(evaluation_router, prefix="/evaluation", tags=["Evaluation"])
 
 @app.get("/", tags=["Health"])
 async def root():

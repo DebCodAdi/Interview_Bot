@@ -2,6 +2,11 @@ import os
 import json
 from typing import List, Dict, Any
 
+try:
+    from services.supabase_service import get_preset_questions
+except Exception:
+    get_preset_questions = None
+
 ROLE_MAP = {
     "Software Engineer": "software_engineer",
     "Data Engineer": "data_engineer",
@@ -65,6 +70,38 @@ def load_questions(role: str) -> List[Dict[str, Any]]:
         # Avoid crashing, return empty list
         print(f"Error loading questions: {e}")
         return []
+
+def _sort_questions(questions: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    return sorted(questions, key=lambda x: x.get("difficulty", 5))
+
+def load_preset_questions(role: str, asked_preset_ids: List[str] = None) -> List[Dict[str, Any]]:
+    """
+    Loads preset questions from Supabase when configured, with local questions.json
+    as a compatibility fallback. Already-asked preset IDs are filtered out; if the
+    full set is exhausted, the cycle resets and all questions are returned.
+    """
+    asked_preset_ids = asked_preset_ids or []
+    all_questions: List[Dict[str, Any]] = []
+
+    if get_preset_questions:
+        try:
+            all_questions = get_preset_questions(role)
+        except Exception as e:
+            print(f"Supabase preset question load failed, falling back to questions.json: {e}")
+
+    if not all_questions:
+        all_questions = load_questions(role)
+
+    if not all_questions:
+        return []
+
+    all_questions = _sort_questions(all_questions)
+    if not asked_preset_ids:
+        return all_questions
+
+    asked = set(asked_preset_ids)
+    unused = [q for q in all_questions if q.get("id") not in asked]
+    return unused if unused else all_questions
 
 def load_coding_questions(role: str) -> List[Dict[str, Any]]:
     role_key = get_role_key(role)

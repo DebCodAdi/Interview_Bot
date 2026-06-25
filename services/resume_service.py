@@ -3,7 +3,7 @@ import re
 import json
 import PyPDF2
 from groq import Groq
-from typing import Dict, List, Any
+from typing import Dict, List, Any, Optional
 
 def clean_json_response(raw_text: str) -> str:
     """
@@ -100,7 +100,64 @@ Extract and return ONLY this JSON structure, no conversation, no markdown blocks
             "weak_areas_to_probe": []
         }
 
-def generate_resume_questions(resume_analysis: Dict[str, Any], role: str) -> List[Dict[str, Any]]:
+def _normalize_text(text: str) -> str:
+    return re.sub(r"\W+", "", (text or "").lower())
+
+def _question_overlaps_preset(question: Dict[str, Any], preset_concepts: Optional[List[str]]) -> bool:
+    if not preset_concepts:
+        return False
+    question_concepts = [str(c).lower() for c in question.get("concepts", [])]
+    concept_set = {str(c).lower() for c in preset_concepts}
+    return any(concept in concept_set for concept in question_concepts)
+
+def _fallback_resume_questions(resume_analysis: Dict[str, Any], role: str) -> List[Dict[str, Any]]:
+    skills = resume_analysis.get("key_skills") or ["core technical skills"]
+    projects = resume_analysis.get("notable_projects") or []
+    project_name = projects[0].get("name") if projects and isinstance(projects[0], dict) else "your most relevant project"
+    templates = [
+        ("resume_001", 3, f"Walk me through how you used {skills[0]} in a real {role} project.", skills[0]),
+        ("resume_002", 4, f"What tradeoffs did you make in {project_name}, and what would you improve now?", project_name),
+        ("resume_003", 5, f"How would you debug a production issue in a system using {skills[min(1, len(skills)-1)]}?", skills[min(1, len(skills)-1)]),
+        ("resume_004", 6, f"Describe a design decision from your resume where scalability or reliability mattered.", "scalability"),
+        ("resume_005", 7, f"If you had to extend {project_name} for 10x more users, what architecture changes would you make?", "architecture"),
+    ]
+    return [
+        {
+            "id": q_id,
+            "difficulty": difficulty,
+            "question": question,
+            "based_on": based_on,
+            "concepts": [str(based_on)],
+            "follow_up_hints": ["Probe for specifics", "Ask for tradeoffs"],
+        }
+        for q_id, difficulty, question, based_on in templates
+    ]
+
+def _filter_resume_questions(
+    questions: List[Dict[str, Any]],
+    asked_resume_questions: Optional[List[str]],
+    preset_concepts: Optional[List[str]],
+) -> List[Dict[str, Any]]:
+    asked = {_normalize_text(text) for text in (asked_resume_questions or []) if text}
+    filtered = []
+    seen = set()
+    for question in questions:
+        text = question.get("question", "")
+        normalized = _normalize_text(text)
+        if not text or normalized in seen or normalized in asked:
+            continue
+        if _question_overlaps_preset(question, preset_concepts):
+            continue
+        seen.add(normalized)
+        filtered.append(question)
+    return filtered
+
+def generate_resume_questions(
+    resume_analysis: Dict[str, Any],
+    role: str,
+    asked_resume_questions: Optional[List[str]] = None,
+    preset_concepts: Optional[List[str]] = None,
+) -> List[Dict[str, Any]]:
     """
     Generates 5 technical questions based on the candidate's specific resume analysis.
     """
@@ -123,6 +180,10 @@ Rules:
 - Probe areas they claimed expertise in
 - Include one question about a specific project they listed
 - Include one question about their strongest skill
+- Do not repeat or closely paraphrase any of these previously asked resume questions:
+{json.dumps(asked_resume_questions or [], indent=2)}
+- Avoid focusing on these preset-question concepts unless unavoidable:
+{json.dumps(preset_concepts or [], indent=2)}
 
 Return ONLY this JSON array structure, no extra text, no conversation, no markdown blocks:
 [
@@ -152,10 +213,70 @@ Return ONLY this JSON array structure, no extra text, no conversation, no markdo
     cleaned_json = clean_json_response(raw_content)
     
     try:
-        return json.loads(cleaned_json)
+        generated = json.loads(cleaned_json)
     except json.JSONDecodeError as e:
         print(f"JSON Decode Error in generate_resume_questions: {e}. Raw content: {raw_content}")
-        return []
+        generated = []
+
+    filtered = _filter_resume_questions(generated, asked_resume_questions, preset_concepts)
+    if len(filtered) >= 5:
+        return filtered[:5]
+
+    fallback = _filter_resume_questions(_fallback_resume_questions(resume_analysis, role), asked_resume_questions, preset_concepts)
+    combined = filtered + [q for q in fallback if _normalize_text(q.get("question", "")) not in {_normalize_text(item.get("question", "")) for item in filtered}]
+    if not combined:
+        combined = _fallback_resume_questions(resume_analysis, role)
+    return combined[:5]
+
+ROLE_BENCHMARKS = {
+    "Software Engineer": {
+        "required_skills": ["Python", "Data Structures", "Algorithms", "System Design"],
+        "required_tools": ["Git"],
+        "preferred_skills": ["Databases", "Cloud", "Testing"],
+        "preferred_tools": ["Docker", "CI/CD"],
+    },
+    "Data Engineer": {
+        "required_skills": ["SQL", "Data Modeling", "ETL", "Python"],
+        "required_tools": ["Spark", "Airflow", "Git"],
+        "preferred_skills": ["Streaming", "Data Warehousing"],
+        "preferred_tools": ["Kafka", "dbt"],
+    },
+    "Machine Learning Engineer": {
+        "required_skills": ["Machine Learning", "Python", "Model Evaluation", "Statistics"],
+        "required_tools": ["TensorFlow", "PyTorch", "Git"],
+        "preferred_skills": ["MLOps", "Feature Engineering"],
+        "preferred_tools": ["MLflow", "Docker"],
+    },
+    "Full Stack Developer": {
+        "required_skills": ["React", "APIs", "Databases", "JavaScript"],
+        "required_tools": ["Git", "Node.js"],
+        "preferred_skills": ["Testing", "System Design"],
+        "preferred_tools": ["Docker", "Next.js"],
+    },
+}
+
+def calculate_readiness(resume_analysis: Dict[str, Any], role: str) -> Dict[str, Any]:
+    benchmark = ROLE_BENCHMARKS.get(role, ROLE_BENCHMARKS["Software Engineer"])
+    candidate_terms = {str(item).lower() for item in resume_analysis.get("key_skills", [])}
+    for project in resume_analysis.get("notable_projects", []):
+        if isinstance(project, dict):
+            candidate_terms.update(str(item).lower() for item in project.get("tech_stack", []))
+
+    def match_score(items: List[str]) -> float:
+        if not items:
+            return 1.0
+        return sum(1 for item in items if item.lower() in candidate_terms) / len(items)
+
+    score = (
+        match_score(benchmark["required_skills"]) * 50
+        + match_score(benchmark["required_tools"]) * 20
+        + match_score(benchmark["preferred_skills"]) * 15
+        + match_score(benchmark["preferred_tools"]) * 15
+    )
+    return {
+        "readiness_score": round(score),
+        "benchmark": benchmark,
+    }
 
 def generate_coding_question(resume_analysis: Dict[str, Any], role: str) -> Dict[str, Any]:
     """

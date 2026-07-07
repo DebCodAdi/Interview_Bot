@@ -52,10 +52,12 @@ def save_summary(data: Dict[str, Any]):
     try:
         return _get_client().table("interview_summary").insert(data).execute()
     except Exception:
-        if "skill_profile" not in data:
+        optional_fields = {"skill_profile", "report"}
+        if not optional_fields.intersection(data):
             raise
         compatible_data = dict(data)
-        compatible_data.pop("skill_profile", None)
+        for field in optional_fields:
+            compatible_data.pop(field, None)
         return _get_client().table("interview_summary").insert(compatible_data).execute()
 
 

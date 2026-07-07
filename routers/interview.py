@@ -19,6 +19,75 @@ from services.evaluator import evaluate_interview
 
 router = APIRouter()
 
+
+def _questions_from_transcript(transcript):
+    return [
+        {"question": item.get("content") or item.get("message") or "", "concepts": []}
+        for item in transcript or []
+        if str(item.get("role", "")).lower() in {"assistant", "interviewer", "bot"}
+    ]
+
+
+def _resolve_interview_context(user_id, interview_id, call_id=None, metadata=None):
+    metadata = metadata or {}
+    resolved_interview_id = interview_id or metadata.get("interview_id")
+    resolved_user_id = user_id or metadata.get("user_id")
+
+    if not resolved_interview_id and call_id and str(call_id).startswith("web-"):
+        possible_id = str(call_id)[4:]
+        if possible_id in interview_sessions:
+            resolved_interview_id = possible_id
+
+    session = interview_sessions.get(resolved_interview_id, {}) if resolved_interview_id else {}
+    if not resolved_user_id:
+        resolved_user_id = session.get("user_id")
+
+    return resolved_user_id, resolved_interview_id, session
+
+
+def _evaluate_completed_interview(
+    user_id,
+    interview_id,
+    transcript,
+    role="Unknown",
+    field="",
+    duration=0,
+    interview_type="Technical Interview",
+    call_id=None,
+    metadata=None,
+):
+    resolved_user_id, resolved_interview_id, session = _resolve_interview_context(
+        user_id=user_id,
+        interview_id=interview_id,
+        call_id=call_id,
+        metadata=metadata,
+    )
+    if not resolved_user_id or not resolved_interview_id:
+        return None
+
+    questions = session.get("questions") or _questions_from_transcript(transcript)
+    if not questions:
+        raise HTTPException(status_code=400, detail="No interview questions available for evaluation.")
+
+    result = evaluate_interview(
+        user_id=resolved_user_id,
+        interview_id=resolved_interview_id,
+        questions=questions,
+        transcript=transcript,
+        interview_type=session.get("interview_type", interview_type),
+        role=session.get("role", role),
+        field=field or session.get("interview_type", interview_type),
+        duration=duration,
+    )
+
+    interview_sessions.pop(resolved_interview_id, None)
+    session_key = session.get("session_key")
+    if session_key:
+        session_db.pop(session_key, None)
+
+    return resolved_interview_id, result
+
+
 @router.post("/start")
 async def start_interview(payload: StartRequest):
     """
@@ -283,39 +352,31 @@ async def save_interview_transcript(payload: dict):
         user_id = payload["user_id"]
         interview_id = payload["interview_id"]
         transcript = payload.get("transcript", [])
-        session = interview_sessions.get(interview_id, {})
-        questions = session.get("questions")
-        if not questions:
-            questions = [
-                {"question": item.get("content") or item.get("message") or "", "concepts": []}
-                for item in transcript
-                if str(item.get("role", "")).lower() in {"assistant", "interviewer", "bot"}
-            ]
-        if not questions:
-            raise HTTPException(status_code=400, detail="No interview questions available for evaluation.")
 
         try:
-            result = evaluate_interview(
+            evaluated = _evaluate_completed_interview(
                 user_id=user_id,
                 interview_id=interview_id,
-                questions=questions,
                 transcript=transcript,
-                interview_type=session.get("interview_type", payload.get("interview_type", "Technical Interview")),
+                role=payload.get("role", "Unknown"),
+                field=payload.get("field", payload.get("interview_type", "")),
+                duration=payload.get("duration", 0),
+                interview_type=payload.get("interview_type", "Technical Interview"),
             )
         except Exception as e:
             raise HTTPException(status_code=503, detail=f"Evaluation failed: {str(e)}")
 
-        interview_sessions.pop(interview_id, None)
-        session_key = session.get("session_key")
-        if session_key:
-            session_db.pop(session_key, None)
+        if not evaluated:
+            raise HTTPException(status_code=400, detail="Interview context not found for evaluation.")
+        evaluated_interview_id, result = evaluated
 
         return {
             "success": True,
             "data": {
                 "status": "evaluation complete",
-                "interview_id": interview_id,
+                "interview_id": evaluated_interview_id,
                 "summary": result["summary"],
+                "report": result["report"],
             },
             "error": None,
         }
@@ -334,6 +395,10 @@ async def save_interview_transcript(payload: dict):
             role = metadata.get("role", "Unknown")
             duration = call.get("duration", 0)
             timestamp = message.get("timestamp") or datetime.utcnow().isoformat()
+            user_id = metadata.get("user_id")
+            interview_id = metadata.get("interview_id")
+            field = metadata.get("field", metadata.get("interview_type", ""))
+            interview_type = metadata.get("interview_type", "Technical Interview")
             
             # Normalize Vapi transcript messages to a clean structure
             raw_messages = message.get("artifact", {}).get("messages", [])
@@ -370,6 +435,11 @@ async def save_interview_transcript(payload: dict):
         duration = payload.get("duration", 0)
         timestamp = payload.get("timestamp") or datetime.utcnow().isoformat()
         role = payload.get("role", "Unknown")
+        user_id = payload.get("user_id")
+        interview_id = payload.get("interview_id")
+        field = payload.get("field", payload.get("interview_type", ""))
+        interview_type = payload.get("interview_type", "Technical Interview")
+        metadata = payload.get("metadata", {})
         
     if not call_id:
         return {
@@ -395,6 +465,39 @@ async def save_interview_transcript(payload: dict):
     try:
         with open(file_path, "w", encoding="utf-8") as f:
             json.dump(save_data, f, indent=2, ensure_ascii=False)
+
+        evaluated = None
+        try:
+            evaluated = _evaluate_completed_interview(
+                user_id=user_id,
+                interview_id=interview_id,
+                transcript=transcript,
+                role=role,
+                field=field,
+                duration=duration,
+                interview_type=interview_type,
+                call_id=call_id,
+                metadata=metadata,
+            )
+        except HTTPException:
+            raise
+        except Exception as e:
+            raise HTTPException(status_code=503, detail=f"Evaluation failed: {str(e)}")
+
+        if evaluated:
+            evaluated_interview_id, result = evaluated
+            return {
+                "success": True,
+                "data": {
+                    "saved": True,
+                    "call_id": call_id,
+                    "status": "evaluation complete",
+                    "interview_id": evaluated_interview_id,
+                    "summary": result["summary"],
+                    "report": result["report"],
+                },
+                "error": None
+            }
             
         return {
             "success": True,
